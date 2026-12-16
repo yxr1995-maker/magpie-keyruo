@@ -1,0 +1,48 @@
+{
+  "name": "magpie-keyruo",
+  "version": "0.1.0",
+  "description": "Magpie & OpenCode provider plugin for KEY RUO (keyruo.com) with persistent browser login, multi-group API key discovery, balance tracking, manual check-in, and daily auto check-in.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "opencode-auth",
+    "keyruo",
+    "sub2api",
+    "checkin"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yxr1995-maker/magpie-keyruo.git"
+  },
+  "homepage": "https://github.com/yxr1995-maker/magpie-keyruo#readme",
+  "bugs": {
+    "url": "https://github.com/yxr1995-maker/magpie-keyruo/issues"
+  },
+  "magpie": {
+    "name": "KEY RUO (keyruo.com)",
+    "icon": "https://keyruo.com/logo.svg",
+    "maxConcurrency": 8,
+    "summary": {
+      "en": "KEY RUO (keyruo.com) provider plugin with browser sign-in, balance tracking, manual & daily auto check-in.",
+      "zh": "KEY RUO (keyruo.com) 供应商插件：支持持久化浏览器登录、自动续期、余额监控、手动签到与每日自动签到。"
+    }
+  }
+}
