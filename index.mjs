@@ -8,6 +8,7 @@ import {
   fetchModels,
   fetchPublicSettings,
   formatUsd,
+  getBeijingDateKey,
   normalizeApiV1Url,
   normalizeBaseUrl,
   performCheckin,
@@ -19,13 +20,30 @@ import { createBrowserLoginFlow } from "./lib/browser-login.mjs";
 export const PROVIDER_ID = "keyruo";
 export const PROVIDER_NAME = "KEY RUO (keyruo.com)";
 
+const OPT_AUTO_GROUP_KEYS = "auto_create_group_keys";
+const OPT_AUTO_DAILY_CHECKIN = "auto_daily_checkin";
+const OPT_EXPOSE_GROUP_MODELS = "expose_group_models";
+
 const DEFAULT_MODELS = {
   "gpt-6.3-astra": buildModelEntry("gpt-6.3-astra"),
   "gpt-6.1-sol": buildModelEntry("gpt-6.1-sol"),
 };
 
+const FAILOVER_STATUSES = new Set([402, 403, 429, 500, 502, 503, 504]);
+
 function isAutoCheckinEnabled(auth) {
   return auth?.autoCheckin !== false;
+}
+
+function readPluginSwitch(magpie, options, key, fallback) {
+  if (typeof magpie?.option === "function") {
+    const val = magpie.option(PROVIDER_ID, key);
+    if (typeof val === "boolean") return val;
+  }
+  if (options && typeof options[key] === "boolean") {
+    return options[key];
+  }
+  return fallback;
 }
 
 function getConsoleUrl(auth, options) {
@@ -109,7 +127,7 @@ async function executeCheckin(
   if (!ignorePause && !isAutoCheckinEnabled(auth)) {
     return {
       outcome: "inactive",
-      message: "该账号已暂停自动签到（可在用量卡片一键重新开启）",
+      message: "该账号已暂停自动签到（可在用量卡片或供应商设置中重新开启）",
     };
   }
 
@@ -180,14 +198,57 @@ async function executeCheckin(
   }
 }
 
-function extractModelFromInit(init) {
-  if (!init?.body || typeof init.body !== "string") return "";
-  try {
-    const parsed = JSON.parse(init.body);
-    return typeof parsed?.model === "string" ? parsed.model.trim() : "";
-  } catch {
-    return "";
+function extractModelFromRequest(input, init) {
+  if (init?.body && typeof init.body === "string") {
+    try {
+      const parsed = JSON.parse(init.body);
+      if (typeof parsed?.model === "string" && parsed.model.trim()) {
+        return parsed.model.trim();
+      }
+    } catch {
+      // ignore body parse failure
+    }
   }
+  // Gemini path fallback: /v1beta/models/<id>:streamGenerateContent
+  try {
+    const u = typeof input === "string" ? new URL(input) : input instanceof URL ? input : new URL(input.url);
+    const m = u.pathname.match(/\/models\/([^/:]+)/);
+    if (m && m[1]) return decodeURIComponent(m[1]);
+  } catch {
+    // ignore URL parse failure
+  }
+  return "";
+}
+
+function ensureResponsesStoreFalse(input, init) {
+  if (!init?.body || typeof init.body !== "string") return init;
+  try {
+    const u = typeof input === "string" ? input : input instanceof URL ? input.href : String(input?.url || "");
+    if (!/\/responses(?:\?|$)/.test(u)) return init;
+    const parsed = JSON.parse(init.body);
+    if (parsed && typeof parsed === "object" && parsed.store === undefined) {
+      return {
+        ...init,
+        body: JSON.stringify({ ...parsed, store: false }),
+      };
+    }
+  } catch {
+    // leave body untouched
+  }
+  return init;
+}
+
+function setKeyOnHeaders(baseHeaders, key) {
+  const headers = new Headers(baseHeaders);
+  headers.delete("x-keyruo-group");
+  if (headers.has("x-api-key")) {
+    headers.set("x-api-key", key);
+  } else if (headers.has("x-goog-api-key")) {
+    headers.set("x-goog-api-key", key);
+  } else {
+    headers.set("authorization", `Bearer ${key}`);
+  }
+  return headers;
 }
 
 const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
@@ -200,6 +261,7 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
         name: PROVIDER_NAME,
         npm: "@ai-sdk/openai-compatible",
         api: normalizeApiV1Url(options?.apiBaseUrl || DEFAULT_API_BASE_URL),
+        decide: true,
         models: DEFAULT_MODELS,
       };
     },
@@ -209,6 +271,45 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
       icon: "https://keyruo.com/logo.svg",
       maxConcurrency: 8,
       refreshLead: 5 * 60 * 1000,
+      // Provider settings switches shown inside KEY RUO's Provider Editor sheet
+      options: [
+        {
+          key: OPT_AUTO_GROUP_KEYS,
+          label: "Auto-create one API key per available group",
+          labels: { zh: "自动为每个可用分组创建 API Key" },
+          description:
+            "Automatically provisions a magpie-<group> key for every available group on keyruo.com/keys and routes models to their matching group.",
+          descriptions: {
+            zh: "在 keyruo.com/keys 自动为每个可用分组补齐一把 magpie-<分组名> 密钥，汇总全部分组模型并按最低倍率优先与跨分组自动故障切换。",
+          },
+          default: true,
+          placement: "top",
+        },
+        {
+          key: OPT_AUTO_DAILY_CHECKIN,
+          label: "Auto check-in fallback on daily activity",
+          labels: { zh: "每日自动签到兜底（配合「高级 → 签到」定时开关）" },
+          description:
+            "Automatically claims daily check-in credits on the first Beijing-day refresh even if Advanced → Check in was left off.",
+          descriptions: {
+            zh: "即使尚未在「高级 → 签到」开启定时开关，插件也会在每个北京日首次读取用量或刷新模型时自动完成签到；如需定时后台签到，请同时展开下方「高级 → 签到」开启。",
+          },
+          default: true,
+          placement: "top",
+        },
+        {
+          key: OPT_EXPOSE_GROUP_MODELS,
+          label: "Also list @group suffixed model aliases",
+          labels: { zh: "同时列出带 @分组 后缀的模型别名" },
+          description:
+            "Lists extra <model>@<group> entries so you can pin a specific group when multiple groups serve the same model.",
+          descriptions: {
+            zh: "当多个分组包含同名模型时，额外列出 <模型>@<分组> 以便手动锁定指定分组（关闭时仍会自动汇总所有分组的不同模型）。",
+          },
+          default: false,
+          filtersModels: true,
+        },
+      ],
       methods: [
         {
           type: "oauth",
@@ -222,7 +323,7 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
                 {
                   label: "开启（推荐）",
                   value: "on",
-                  hint: "登录时若今日未签将自动补签，并配合「设置 → 用量 → 插件」每日自动签到",
+                  hint: "自动补签今日额度，并支持在供应商设置页「高级 → 签到」配置每日定时签到",
                 },
                 {
                   label: "暂不开启",
@@ -231,16 +332,35 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
                 },
               ],
             },
+            {
+              type: "select",
+              key: "ensureAllGroups",
+              message: "多分组 API Key 策略",
+              options: [
+                {
+                  label: "为每个可用分组都自动创建/同步一把 Key（推荐）",
+                  value: "all",
+                  hint: "自动覆盖 OpenAI / Claude / Gemini / Antigravity 等所有可用分组",
+                },
+                {
+                  label: "仅使用已有 Key（无 Key 时仅创建默认分组）",
+                  value: "single",
+                },
+              ],
+            },
           ],
           async authorize(inputs = {}) {
             const autoCheckin = inputs?.autoCheckin !== "off";
+            const ensureAllGroups =
+              inputs?.ensureAllGroups !== "single" &&
+              readPluginSwitch(magpie, options, OPT_AUTO_GROUP_KEYS, true);
             const consoleUrl = normalizeBaseUrl(options?.consoleUrl || DEFAULT_CONSOLE_URL, DEFAULT_CONSOLE_URL);
             const flow = await createBrowserLoginFlow({ consoleUrl, fetchImpl });
 
             return {
               url: flow.bridgeUrl,
               instructions: flow.hasPopupBrowser
-                ? "已弹出独立持久化浏览器窗口打开 keyruo.com/keys（支持 LinuxDo / 邮箱密码登录），登录后将自动抓取凭证、同步 API Key 并完成授权。"
+                ? "已弹出独立持久化浏览器窗口打开 keyruo.com/keys（支持 LinuxDo / 邮箱密码登录），登录后将自动抓取凭证、为各可用分组创建/同步 API Key 并完成授权。"
                 : "请在打开的本地授权页中按提示完成 keyruo.com 登录并粘贴 Token。",
               method: "auto",
               async callback(_code, { signal } = {}) {
@@ -251,10 +371,14 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
                     options?.apiBaseUrl || settings.apiBaseUrl || DEFAULT_API_BASE_URL,
                     DEFAULT_API_BASE_URL,
                   );
-                  const keySync = await syncAccountKeys(consoleUrl, session.accessToken, { fetchImpl, signal });
+                  const keySync = await syncAccountKeys(consoleUrl, session.accessToken, {
+                    ensureAllGroups,
+                    fetchImpl,
+                    signal,
+                  });
+                  let lastAutoCheckinDay = "";
                   if (autoCheckin) {
-                    // Best-effort immediate check-in right after first sign-in if unclaimed today
-                    await executeCheckin(
+                    const ci = await executeCheckin(
                       {
                         type: "oauth",
                         access: session.accessToken,
@@ -265,7 +389,10 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
                       null,
                       options,
                       { ignorePause: true, fetchImpl, signal },
-                    ).catch(() => {});
+                    ).catch(() => null);
+                    if (ci?.outcome === "claimed" || ci?.outcome === "done") {
+                      lastAutoCheckinDay = getBeijingDateKey();
+                    }
                   }
                   const accountId = session.user.email || session.user.username || `user-${session.user.id}`;
                   return {
@@ -280,6 +407,8 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
                     consoleUrl,
                     apiBaseUrl,
                     autoCheckin,
+                    ensureAllGroups,
+                    lastAutoCheckinDay,
                     userEmail: session.user.email,
                     userName: session.user.username,
                   };
@@ -297,7 +426,7 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
         },
         {
           type: "oauth",
-          label: "手动 Token 登录（支持签到与自动续期）",
+          label: "手动 Token 登录（支持多分组建 Key、签到与自动续期）",
           prompts: [
             {
               type: "password",
@@ -313,10 +442,13 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
               placeholder: "留空则不自动续期",
             },
             {
-              type: "password",
-              key: "apiKey",
-              message: "API Key（可选，留空将从 keyruo.com/keys 自动获取或创建）",
-              placeholder: "sk-...",
+              type: "select",
+              key: "ensureAllGroups",
+              message: "多分组 API Key 策略",
+              options: [
+                { label: "为每个可用分组都自动创建/同步一把 Key（推荐）", value: "all" },
+                { label: "仅同步已有 Key（无 Key 时创建默认分组）", value: "single" },
+              ],
             },
             {
               type: "select",
@@ -332,7 +464,9 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
             const consoleUrl = normalizeBaseUrl(options?.consoleUrl || DEFAULT_CONSOLE_URL, DEFAULT_CONSOLE_URL);
             const accessToken = String(inputs.accessToken || "").trim();
             const refreshToken = String(inputs.refreshToken || "").trim();
-            const manualKey = String(inputs.apiKey || "").trim();
+            const ensureAllGroups =
+              inputs.ensureAllGroups !== "single" &&
+              readPluginSwitch(magpie, options, OPT_AUTO_GROUP_KEYS, true);
             const autoCheckin = inputs.autoCheckin !== "off";
 
             try {
@@ -344,12 +478,15 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
                 options?.apiBaseUrl || settings.apiBaseUrl || DEFAULT_API_BASE_URL,
                 DEFAULT_API_BASE_URL,
               );
-              const keySync = manualKey
-                ? { primaryKey: manualKey, keys: [{ key: manualKey, name: "manual", groupId: null, platform: "" }] }
-                : await syncAccountKeys(consoleUrl, accessToken, { fetchImpl, signal });
+              const keySync = await syncAccountKeys(consoleUrl, accessToken, {
+                ensureAllGroups,
+                fetchImpl,
+                signal,
+              });
 
+              let lastAutoCheckinDay = "";
               if (autoCheckin) {
-                await executeCheckin(
+                const ci = await executeCheckin(
                   {
                     type: "oauth",
                     access: accessToken,
@@ -360,7 +497,10 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
                   null,
                   options,
                   { ignorePause: true, fetchImpl, signal },
-                ).catch(() => {});
+                ).catch(() => null);
+                if (ci?.outcome === "claimed" || ci?.outcome === "done") {
+                  lastAutoCheckinDay = getBeijingDateKey();
+                }
               }
 
               const accountId = user.email || user.username || `user-${user.id}`;
@@ -376,6 +516,8 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
                 consoleUrl,
                 apiBaseUrl,
                 autoCheckin,
+                ensureAllGroups,
+                lastAutoCheckinDay,
                 userEmail: user.email,
                 userName: user.username,
               };
@@ -389,7 +531,7 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
         },
         {
           type: "api",
-          label: "仅 API Key 登录（来自 keyruo.com/keys，不含签到）",
+          label: "仅单把 API Key 登录（来自 keyruo.com/keys，不含签到）",
           placeholder: "sk-...",
         },
       ],
@@ -417,18 +559,24 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
       async loader(getAuth) {
         const auth = await getAuth();
         if (!auth) return {};
-        const apiV1 = normalizeApiV1Url(getApiBaseUrl(auth, options));
+        const customApiBase = options?.apiBaseUrl ? normalizeApiV1Url(options.apiBaseUrl) : undefined;
         let primaryKey = auth.type === "api" ? auth.key : auth.apiKey;
         let keyEntries = Array.isArray(auth?.apiKeys) ? auth.apiKeys : [];
-        let modelKeyMap = auth?.modelKeyMap && typeof auth.modelKeyMap === "object" ? auth.modelKeyMap : {};
+        const modelKeyMap = auth?.modelKeyMap && typeof auth.modelKeyMap === "object" ? auth.modelKeyMap : {};
+        const modelKeyPools =
+          auth?.modelKeyPools && typeof auth.modelKeyPools === "object" ? auth.modelKeyPools : {};
+        const groupKeyMap = auth?.groupKeyMap && typeof auth.groupKeyMap === "object" ? auth.groupKeyMap : {};
 
         if (!primaryKey && auth.type === "oauth" && auth.access) {
+          const ensureAllGroups =
+            auth.ensureAllGroups !== false &&
+            readPluginSwitch(magpie, options, OPT_AUTO_GROUP_KEYS, true);
           try {
             const { value: keySync, auth: activeAuth } = await withAutoRefresh(
               auth,
               client,
               options,
-              (token, consoleUrl) => syncAccountKeys(consoleUrl, token, { fetchImpl }),
+              (token, consoleUrl) => syncAccountKeys(consoleUrl, token, { ensureAllGroups, fetchImpl }),
               { fetchImpl },
             );
             primaryKey = keySync.primaryKey;
@@ -445,25 +593,40 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
           }
         }
 
-        if (!primaryKey) return { baseURL: apiV1 };
+        // Omit baseURL unless explicitly overridden in plugin options so per-model api.url
+        // (/v1 vs /v1beta vs /antigravity/v1) takes precedence in Magpie's pluginRequestBase
+        if (!primaryKey) return customApiBase ? { baseURL: customApiBase } : {};
 
         return {
-          baseURL: apiV1,
+          ...(customApiBase ? { baseURL: customApiBase } : {}),
           apiKey: primaryKey,
-          async fetch(input, init) {
-            const reqModel = extractModelFromInit(init);
-            const selectedKey = (reqModel && modelKeyMap[reqModel]) || primaryKey;
-            const headers = new Headers(init?.headers);
+          async fetch(input, rawInit) {
+            const init = ensureResponsesStoreFalse(input, rawInit);
+            const incomingHeaders = new Headers(init?.headers);
+            const pinnedGroupId = incomingHeaders.get("x-keyruo-group");
+            const reqModel = extractModelFromRequest(input, init);
 
-            if (headers.has("x-api-key")) {
-              headers.set("x-api-key", selectedKey);
-            } else if (headers.has("x-goog-api-key")) {
-              headers.set("x-goog-api-key", selectedKey);
+            let candidateKeys = [];
+            if (pinnedGroupId && groupKeyMap[pinnedGroupId]) {
+              candidateKeys = [groupKeyMap[pinnedGroupId]];
+            } else if (reqModel && Array.isArray(modelKeyPools[reqModel]) && modelKeyPools[reqModel].length > 0) {
+              candidateKeys = modelKeyPools[reqModel];
+            } else if (reqModel && modelKeyMap[reqModel]) {
+              candidateKeys = [modelKeyMap[reqModel]];
             } else {
-              headers.set("authorization", `Bearer ${selectedKey}`);
+              candidateKeys = [primaryKey];
             }
 
-            return fetchImpl(input, { ...init, headers });
+            let lastRes = null;
+            for (let i = 0; i < candidateKeys.length; i += 1) {
+              const headers = setKeyOnHeaders(init?.headers, candidateKeys[i]);
+              const res = await fetchImpl(input, { ...init, headers });
+              lastRes = res;
+              if (res.ok || i === candidateKeys.length - 1 || !FAILOVER_STATUSES.has(res.status)) {
+                return res;
+              }
+            }
+            return lastRes;
           },
         };
       },
@@ -475,11 +638,11 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
         }
         if (auth.type !== "oauth" || !auth.access) {
           return {
-            plan: "仅 API Key 模式",
+            plan: "仅单把 API Key 模式",
             windows: [
               {
                 name: "每日签到",
-                display: "请使用浏览器登录 KEY RUO 以显示余额与自动签到",
+                display: "请使用浏览器登录 KEY RUO 以启用全分组自动开 Key 与每日签到",
                 aside: true,
               },
             ],
@@ -487,11 +650,17 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
         }
 
         try {
+          let currentAuth = auth;
+          const todayBj = getBeijingDateKey();
+          const fallbackAutoOn =
+            isAutoCheckinEnabled(currentAuth) &&
+            readPluginSwitch(magpie, options, OPT_AUTO_DAILY_CHECKIN, true);
+
           const {
-            value: { user, checkin },
-            auth: activeAuth,
+            value: { user, checkin: initialCheckin },
+            auth: refreshedAuth,
           } = await withAutoRefresh(
-            auth,
+            currentAuth,
             client,
             options,
             async (token, consoleUrl) => {
@@ -503,9 +672,40 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
             },
             { fetchImpl },
           );
+          currentAuth = refreshedAuth;
+          let checkin = initialCheckin;
+          let currentBalance = user.balance;
 
-          const autoOn = isAutoCheckinEnabled(activeAuth);
-          const balanceStr = formatUsd(user.balance);
+          // Daily auto check-in fallback if unclaimed on a new Beijing day
+          if (
+            fallbackAutoOn &&
+            checkin &&
+            checkin.enabled &&
+            !checkin.checkedIn &&
+            currentAuth.lastAutoCheckinDay !== todayBj
+          ) {
+            const autoClaim = await executeCheckin(currentAuth, client, options, {
+              ignorePause: false,
+              fetchImpl,
+            });
+            if (autoClaim.outcome === "claimed" || autoClaim.outcome === "done") {
+              currentAuth = { ...currentAuth, lastAutoCheckinDay: todayBj };
+              await saveAuth(client, currentAuth).catch(() => {});
+              if (autoClaim.outcome === "claimed" && Number.isFinite(autoClaim.credit)) {
+                currentBalance += autoClaim.credit;
+                checkin = {
+                  ...checkin,
+                  checkedIn: true,
+                  totalCount: (checkin.totalCount || 0) + 1,
+                };
+              }
+            }
+          }
+
+          const autoOn = isAutoCheckinEnabled(currentAuth);
+          const balanceStr = formatUsd(currentBalance);
+          const groupKeyCount = Array.isArray(currentAuth.apiKeys) ? currentAuth.apiKeys.length : currentAuth.apiKey ? 1 : 0;
+
           let checkinDisplay = "暂无法获取签到状态";
           if (checkin) {
             if (!checkin.enabled) {
@@ -524,7 +724,7 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
           const windows = [
             {
               name: "账户余额",
-              balance: user.balance,
+              balance: currentBalance,
               balanceText: balanceStr,
               unit: "USD",
             },
@@ -542,7 +742,7 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
 
           windows.push({
             name: "每日签到",
-            display: checkinDisplay,
+            display: `${checkinDisplay} · 已绑 ${groupKeyCount} 个分组 Key`,
             aside: true,
           });
 
@@ -556,6 +756,11 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
               });
             }
             actions.push({
+              id: "sync-group-keys",
+              label: "Sync keys for all groups",
+              labels: { zh: "补齐各分组密钥" },
+            });
+            actions.push({
               id: "toggle-auto-checkin",
               label: autoOn ? "Pause auto check-in" : "Enable auto check-in",
               labels: { zh: autoOn ? "暂停自动签到" : "开启自动签到" },
@@ -565,16 +770,11 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
               label: "Manage API keys",
               labels: { zh: "管理密钥 (/keys)" },
             });
-            actions.push({
-              id: "open-dashboard",
-              label: "Open console",
-              labels: { zh: "打开控制台" },
-            });
           }
 
           return {
-            user: user.email || user.username || activeAuth.accountId,
-            plan: autoOn ? "自动签到: 开启" : "自动签到: 暂停",
+            user: user.email || user.username || currentAuth.accountId,
+            plan: `${autoOn ? "自动签到: 开启" : "自动签到: 暂停"} · ${groupKeyCount} 分组`,
             balance: balanceStr,
             windows,
             actions: actions.length > 0 ? actions.slice(0, 4) : undefined,
@@ -611,6 +811,61 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
           return { url: `${consoleUrl}/dashboard` };
         }
 
+        if (id === "sync-group-keys") {
+          if (!auth || auth.type !== "oauth" || !auth.access) {
+            return {
+              message: "Please sign in via browser or token to auto-create keys for all groups.",
+              messages: { zh: "请使用浏览器或 Token 登录，才能自动为所有可用分组创建密钥。" },
+            };
+          }
+          const { value: keySync, auth: activeAuth } = await withAutoRefresh(
+            auth,
+            client,
+            options,
+            (token, rootUrl) =>
+              syncAccountKeys(rootUrl, token, {
+                ensureAllGroups: true,
+                fetchImpl,
+                signal,
+              }),
+            { fetchImpl, signal },
+          );
+          const apiBaseUrl = getApiBaseUrl(activeAuth, options);
+          const exposeGroupAliases = readPluginSwitch(magpie, options, OPT_EXPOSE_GROUP_MODELS, false);
+          const { modelKeyMap, modelKeyPools, groupKeyMap } = await fetchModels(
+            apiBaseUrl,
+            keySync.keys,
+            {},
+            { exposeGroupAliases, fetchImpl, signal },
+          );
+          await saveAuth(client, {
+            ...activeAuth,
+            apiKey: keySync.primaryKey || activeAuth.apiKey,
+            apiKeys: keySync.keys,
+            modelKeyMap,
+            modelKeyPools,
+            groupKeyMap,
+            ensureAllGroups: true,
+          });
+
+          const groupNames = [
+            ...new Set(keySync.keys.map((k) => k.groupName || k.platform || "default").filter(Boolean)),
+          ].join("、");
+          const createdNote =
+            keySync.createdGroups.length > 0
+              ? `本次新建 ${keySync.createdGroups.length} 个分组密钥（${keySync.createdGroups.join("、")}）`
+              : "所有可用分组均已有可用密钥";
+          const skipNote =
+            keySync.failedGroups.length > 0
+              ? `；${keySync.failedGroups.length} 个受限分组已跳过`
+              : "";
+          const zhMsg = `${createdNote}，当前共激活 ${keySync.keys.length} 把密钥（${groupNames || "无"}）${skipNote}。可在供应商编辑页点击「重新获取模型」刷新模型列表。`;
+          return {
+            message: zhMsg.slice(0, 290),
+            messages: { zh: zhMsg.slice(0, 290) },
+          };
+        }
+
         if (id === "toggle-auto-checkin") {
           if (!auth || auth.type !== "oauth") {
             return {
@@ -622,11 +877,11 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
           await saveAuth(client, { ...auth, autoCheckin: next });
           return {
             message: next
-              ? "Auto check-in enabled for this account. Make sure daily check-in is switched on in Settings → Usage → Plugins."
+              ? "Auto check-in enabled for this account. Open KEY RUO → Advanced → Check in to set a daily schedule."
               : "Auto check-in paused for this account.",
             messages: {
               zh: next
-                ? "已开启该账号的自动签到（请确认已在「设置 → 用量 → 插件」打开 KEY RUO 的每日签到总开关）。"
+                ? "已开启该账号自动签到（定时后台签到可在供应商页点开 KEY RUO → 底部「高级」→「签到」中开启并设置时间）。"
                 : "已暂停该账号的自动签到。",
             },
           };
@@ -656,15 +911,22 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
       async models(provider, { auth } = {}) {
         if (!auth) return provider.models;
         const apiBaseUrl = getApiBaseUrl(auth, options);
+        const exposeGroupAliases = readPluginSwitch(magpie, options, OPT_EXPOSE_GROUP_MODELS, false);
 
         if (auth.type === "api") {
           if (!auth.key) return provider.models;
-          const { models } = await fetchModels(apiBaseUrl, auth.key, provider.models, { fetchImpl });
+          const { models } = await fetchModels(apiBaseUrl, auth.key, provider.models, {
+            exposeGroupAliases: false,
+            fetchImpl,
+          });
           return models;
         }
 
         let keyList = Array.isArray(auth.apiKeys) && auth.apiKeys.length > 0 ? auth.apiKeys : [];
         let activeAuth = auth;
+        const ensureAllGroups =
+          auth.ensureAllGroups !== false &&
+          readPluginSwitch(magpie, options, OPT_AUTO_GROUP_KEYS, true);
 
         if (auth.access) {
           try {
@@ -672,7 +934,7 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
               auth,
               client,
               options,
-              (token, consoleUrl) => syncAccountKeys(consoleUrl, token, { fetchImpl }),
+              (token, consoleUrl) => syncAccountKeys(consoleUrl, token, { ensureAllGroups, fetchImpl }),
               { fetchImpl },
             );
             activeAuth = synced.auth;
@@ -689,18 +951,27 @@ const KeyruoAuthPlugin = async ({ client, magpie } = {}, options = {}) => {
         }
         if (keyList.length === 0) return provider.models;
 
-        const { models, modelKeyMap } = await fetchModels(apiBaseUrl, keyList, provider.models, { fetchImpl });
+        const { models, modelKeyMap, modelKeyPools, groupKeyMap } = await fetchModels(
+          apiBaseUrl,
+          keyList,
+          provider.models,
+          { exposeGroupAliases, fetchImpl },
+        );
         const nextPrimary = keyList[0]?.key || activeAuth.apiKey;
 
         if (
           Object.keys(modelKeyMap).length > 0 &&
-          (nextPrimary !== auth.apiKey || JSON.stringify(modelKeyMap) !== JSON.stringify(auth.modelKeyMap || {}))
+          (nextPrimary !== auth.apiKey ||
+            JSON.stringify(modelKeyPools) !== JSON.stringify(auth.modelKeyPools || {}) ||
+            JSON.stringify(groupKeyMap) !== JSON.stringify(auth.groupKeyMap || {}))
         ) {
           await saveAuth(client, {
             ...activeAuth,
             apiKey: nextPrimary,
             apiKeys: keyList,
             modelKeyMap,
+            modelKeyPools,
+            groupKeyMap,
           }).catch(() => {});
         }
 

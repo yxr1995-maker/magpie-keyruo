@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_NAME="${1:-magpie-keyruo}"
-DESC="Magpie & OpenCode provider plugin for KEY RUO (keyruo.com) with persistent browser login, multi-group API key discovery, balance tracking, manual check-in, and daily auto check-in."
+DESC="Magpie & OpenCode provider plugin for KEY RUO (keyruo.com) with persistent browser login, automatic per-group API key provisioning, multi-protocol routing, balance tracking, and daily auto check-in."
 
 cd "$(dirname "$0")"
 
@@ -23,7 +23,6 @@ fi
 
 GH_USER="$(gh api user -q .login)"
 
-# 自动将 package.json 与 README.md 中的仓库地址对齐到当前 GitHub 用户名与仓库名
 node - "${GH_USER}" "${REPO_NAME}" <<'EOF'
 const fs = require("node:fs");
 const [user, repo] = process.argv.slice(2);
@@ -42,15 +41,22 @@ if [ ! -d .git ]; then
   git init -b main
 fi
 
+if gh repo view "${GH_USER}/${REPO_NAME}" >/dev/null 2>&1; then
+  git remote remove origin 2>/dev/null || true
+  git remote add origin "https://github.com/${GH_USER}/${REPO_NAME}.git"
+  git fetch origin main >/dev/null 2>&1 || true
+  if git show-ref --verify --quiet refs/remotes/origin/main && ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+    git reset --soft origin/main
+  fi
+fi
+
 git add -A
 if ! git diff --cached --quiet; then
-  git commit -m "feat: KEY RUO (keyruo.com) Magpie plugin with browser login and auto check-in"
+  git commit -m "feat: auto-create API keys per group with multi-protocol routing & settings switches (v0.2.0)"
 fi
 
 if gh repo view "${GH_USER}/${REPO_NAME}" >/dev/null 2>&1; then
-  echo "📦 远程仓库 ${GH_USER}/${REPO_NAME} 已存在，正在推送更新..."
-  git remote remove origin 2>/dev/null || true
-  git remote add origin "https://github.com/${GH_USER}/${REPO_NAME}.git"
+  echo "📦 正在推送 v0.2.0 更新至 ${GH_USER}/${REPO_NAME}..."
   git branch -M main
   git push -u origin main
 else
@@ -63,7 +69,6 @@ else
     --push
 fi
 
-echo "🏷️  正在添加 magpie-plugin 等话题标签（自动收录至 Magpie Discover → Unofficial, on GitHub）..."
 gh repo edit "${GH_USER}/${REPO_NAME}" \
   --add-topic magpie-plugin \
   --add-topic opencode-plugin \
@@ -71,6 +76,5 @@ gh repo edit "${GH_USER}/${REPO_NAME}" \
   --add-topic sub2api >/dev/null 2>&1 || true
 
 echo ""
-echo "✅ 已成功开源至：https://github.com/${GH_USER}/${REPO_NAME}"
-echo "🔗 Magpie 分享页：https://usemagpie.ai/p/github/${GH_USER}/${REPO_NAME}"
-echo "📥 一键安装命令：magpie plugin add github:${GH_USER}/${REPO_NAME}"
+echo "✅ 已推送至：https://github.com/${GH_USER}/${REPO_NAME}"
+echo "🔄 Magpie 更新命令：magpie plugin update"

@@ -1,7 +1,7 @@
 {
   "name": "magpie-keyruo",
-  "version": "0.1.0",
-  "description": "Magpie & OpenCode provider plugin for KEY RUO (keyruo.com) with persistent browser login, multi-group API key discovery, balance tracking, manual check-in, and daily auto check-in.",
+  "version": "0.2.0",
+  "description": "Magpie & OpenCode provider plugin for KEY RUO (keyruo.com) with persistent browser login, automatic per-group API key provisioning, multi-protocol routing, balance tracking, and daily auto check-in.",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -41,8 +41,8 @@
     "icon": "https://keyruo.com/logo.svg",
     "maxConcurrency": 8,
     "summary": {
-      "en": "KEY RUO (keyruo.com) provider plugin with browser sign-in, balance tracking, manual & daily auto check-in.",
-      "zh": "KEY RUO (keyruo.com) 供应商插件：支持持久化浏览器登录、自动续期、余额监控、手动签到与每日自动签到。"
+      "en": "KEY RUO (keyruo.com) plugin: browser sign-in, auto per-group API keys, balance tracking & daily auto check-in.",
+      "zh": "KEY RUO (keyruo.com) 插件：持久化浏览器登录、自动按分组创建与路由密钥、余额监控与每日自动签到。"
     }
   }
 }

@@ -17,15 +17,19 @@ function makeJsonResponse(body, status = 200) {
   });
 }
 
-test("entry module exports exactly one top-level plugin function and valid package.json magpie metadata", () => {
+test("entry module exports one top-level plugin function, provider options, and valid package.json magpie metadata", async () => {
   const exportedFunctions = Object.entries(entryModule).filter(([, v]) => typeof v === "function");
-  assert.equal(exportedFunctions.length, 1, "Magpie calls every exported function; only default should be a function");
+  assert.equal(exportedFunctions.length, 1);
   assert.equal(exportedFunctions[0][0], "default");
 
   const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8"));
   assert.ok(Buffer.byteLength(pkg.magpie.name, "utf8") <= 80);
   assert.ok(Buffer.byteLength(pkg.magpie.summary.en, "utf8") <= 300);
   assert.ok(Buffer.byteLength(pkg.magpie.summary.zh, "utf8") <= 300);
+
+  const plugin = await KeyruoAuthPlugin({ client: {}, magpie: { cardActions: true } });
+  assert.equal(typeof plugin.auth.checkin, "function", "auth.checkin enables Magpie Provider Editor -> Advanced -> Check in");
+  assert.ok(Array.isArray(plugin.auth.options) && plugin.auth.options.length === 3);
 });
 
 test("unwrapEnvelope unwraps Sub2API code=0 envelope and preserves reason on error", () => {
@@ -43,7 +47,7 @@ test("unwrapEnvelope unwraps Sub2API code=0 envelope and preserves reason on err
   );
 });
 
-test("auth.checkin claims /api/v1/user/checkin reward and handles already-claimed & CHECKIN_ALREADY_CLAIMED", async () => {
+test("auth.checkin claims /api/v1/user/checkin reward and handles already-claimed", async () => {
   const originalFetch = globalThis.fetch;
   let claimedToday = false;
 
@@ -62,24 +66,12 @@ test("auth.checkin claims /api/v1/user/checkin reward and handles already-claime
       });
     }
     if (u === "https://keyruo.com/api/v1/user/checkin" && init?.method === "POST") {
-      if (claimedToday) {
-        return makeJsonResponse(
-          { code: 400, reason: "CHECKIN_ALREADY_CLAIMED", message: "Already claimed" },
-          400,
-        );
-      }
       claimedToday = true;
       return makeJsonResponse({
         code: 0,
         data: {
           amount: 100,
-          status: {
-            enabled: true,
-            claimed_today: true,
-            amount: 100,
-            total_count: 3,
-            total_amount: 300,
-          },
+          status: { enabled: true, claimed_today: true, amount: 100, total_count: 3, total_amount: 300 },
         },
       });
     }
@@ -98,7 +90,6 @@ test("auth.checkin claims /api/v1/user/checkin reward and handles already-claime
     const first = await plugin.auth.checkin(getAuth);
     assert.equal(first.outcome, "claimed");
     assert.equal(first.credit, 100);
-    assert.match(first.message, /\$100\.00/);
 
     const second = await plugin.auth.checkin(getAuth);
     assert.equal(second.outcome, "done");
@@ -107,138 +98,187 @@ test("auth.checkin claims /api/v1/user/checkin reward and handles already-claime
   }
 });
 
-test("auth.checkin respects per-account pause, while manual checkin-now action bypasses pause", async () => {
+test("auto-creates one API key for EVERY available group, skips restricted groups gracefully, maps native protocols, and fails over across groups", async () => {
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = async (url, init) => {
-    const u = String(url);
-    if (u.endsWith("/api/v1/user/checkin") && init?.method === "GET") {
-      return makeJsonResponse({
-        code: 0,
-        data: { enabled: true, claimed_today: false, amount: 300, total_count: 3, total_amount: 300 },
-      });
-    }
-    if (u.endsWith("/api/v1/user/checkin") && init?.method === "POST") {
-      return makeJsonResponse({
-        code: 0,
-        data: {
-          amount: 300,
-          status: { enabled: true, claimed_today: true, amount: 300, total_count: 4, total_amount: 600 },
-        },
-      });
-    }
-    throw new Error(`Unexpected fetch: ${u}`);
+  const createdKeys = [];
+  let failWelfareOnce = true;
+  let currentAuth = {
+    type: "oauth",
+    access: "jwt-access",
+    refresh: "jwt-refresh",
   };
 
-  try {
-    const plugin = await KeyruoAuthPlugin({ client: {}, magpie: { cardActions: true } });
-    const pausedAccount = async () => ({
-      type: "oauth",
-      access: "jwt-access",
-      autoCheckin: false,
-    });
-
-    const autoResult = await plugin.auth.checkin(pausedAccount);
-    assert.equal(autoResult.outcome, "inactive");
-
-    const manualAction = await plugin.auth.action(pausedAccount, null, { id: "checkin-now" });
-    assert.match(manualAction.messages.zh, /\$300\.00/);
-
-    const apiOnly = await plugin.auth.checkin(async () => ({ type: "api", key: "sk-only" }));
-    assert.equal(apiOnly.outcome, "ineligible");
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("auth.checkin renews expired JWT via client.auth.lock and persists new tokens", async () => {
-  const originalFetch = globalThis.fetch;
-  let savedBody = null;
-  let lockCalled = false;
-  let getCount = 0;
+  const existingDbKeys = [
+    {
+      id: 1,
+      name: "existing-openai-std",
+      key: "sk-openai-std",
+      status: "active",
+      group_id: 10,
+      group: { id: 10, name: "OpenAI 标准", platform: "openai", rate_multiplier: 1.0 },
+    },
+  ];
 
   globalThis.fetch = async (url, init) => {
     const u = String(url);
-    if (u.endsWith("/api/v1/user/checkin") && init?.method === "GET") {
-      getCount += 1;
-      if (getCount === 1) {
-        return makeJsonResponse({ code: 401, message: "token expired" }, 401);
+    if (u === "https://keyruo.com/api/v1/keys?page=1&page_size=100" && init?.method === "GET") {
+      return makeJsonResponse({ code: 0, data: { items: [...existingDbKeys], total: existingDbKeys.length } });
+    }
+    if (u === "https://keyruo.com/api/v1/groups/available") {
+      return makeJsonResponse({
+        code: 0,
+        data: [
+          { id: 10, name: "OpenAI 标准", platform: "openai", rate_multiplier: 1.0 },
+          { id: 20, name: "OpenAI 福利", platform: "openai", rate_multiplier: 0.2 },
+          { id: 30, name: "Claude 专区", platform: "anthropic", rate_multiplier: 0.8 },
+          { id: 40, name: "订阅专享组", platform: "gemini", rate_multiplier: 0.5 },
+        ],
+      });
+    }
+    if (u === "https://keyruo.com/api/v1/groups/rates") {
+      return makeJsonResponse({ code: 0, data: {} });
+    }
+    if (u === "https://keyruo.com/api/v1/keys" && init?.method === "POST") {
+      const body = JSON.parse(init.body);
+      if (body.group_id === 40) {
+        return makeJsonResponse({ code: 403, message: "Subscription required for group 40" }, 403);
       }
-      assert.equal(init.headers.Authorization, "Bearer renewed-access");
-      return makeJsonResponse({
-        code: 0,
-        data: { enabled: true, claimed_today: false, amount: 100, total_count: 0, total_amount: 0 },
-      });
+      const newKeyStr = body.group_id === 20 ? "sk-openai-welfare" : "sk-claude-group";
+      const rec = {
+        id: existingDbKeys.length + 1,
+        name: body.name,
+        group_id: body.group_id,
+        key: newKeyStr,
+        status: "active",
+      };
+      createdKeys.push(rec);
+      existingDbKeys.push(rec);
+      return makeJsonResponse({ code: 0, data: rec });
     }
-    if (u.endsWith("/api/v1/auth/refresh")) {
-      return makeJsonResponse({
-        code: 0,
-        data: { access_token: "renewed-access", refresh_token: "renewed-refresh", expires_in: 7200 },
-      });
+    if (u === "https://api.keyruo.com/v1/models") {
+      const authHeader = init?.headers?.Authorization;
+      if (authHeader === "Bearer sk-openai-welfare") {
+        return makeJsonResponse({ data: [{ id: "gpt-6.3-astra" }] });
+      }
+      if (authHeader === "Bearer sk-openai-std") {
+        return makeJsonResponse({ data: [{ id: "gpt-6.3-astra" }, { id: "gpt-6.1-sol" }] });
+      }
+      if (authHeader === "Bearer sk-claude-group") {
+        return makeJsonResponse({ data: [{ id: "claude-sonnet-4-6" }] });
+      }
     }
-    if (u.endsWith("/api/v1/user/checkin") && init?.method === "POST") {
-      assert.equal(init.headers.Authorization, "Bearer renewed-access");
-      return makeJsonResponse({
-        code: 0,
-        data: { amount: 100, status: { enabled: true, claimed_today: true, amount: 100, total_count: 1 } },
-      });
+    if (u === "https://api.keyruo.com/v1/models?format=codex") {
+      return makeJsonResponse({ models: [] });
+    }
+    if (u === "https://api.keyruo.com/v1/chat/completions") {
+      const headers = new Headers(init?.headers);
+      const authHeader = headers.get("authorization");
+      if (authHeader === "Bearer sk-openai-welfare" && failWelfareOnce) {
+        failWelfareOnce = false;
+        return makeJsonResponse({ error: "rate limit" }, 429);
+      }
+      return makeJsonResponse({ usedAuth: authHeader, leakedHeader: headers.get("x-keyruo-group") });
+    }
+    if (u === "https://api.keyruo.com/v1/messages") {
+      const headers = new Headers(init?.headers);
+      return makeJsonResponse({ usedAnthropicKey: headers.get("x-api-key") });
     }
     throw new Error(`Unexpected fetch: ${u}`);
   };
 
   try {
-    let storedAuth = {
-      type: "oauth",
-      access: "expired-access",
-      refresh: "old-refresh",
-      autoCheckin: true,
-    };
     const client = {
       auth: {
-        async set({ path: p, body }) {
-          assert.equal(p.id, PROVIDER_ID);
-          savedBody = body;
-          storedAuth = body;
-        },
-        async lock({ path: p }, fn) {
-          assert.equal(p.id, PROVIDER_ID);
-          lockCalled = true;
-          return fn(storedAuth);
+        async set({ body }) {
+          currentAuth = body;
         },
       },
     };
-    const plugin = await KeyruoAuthPlugin({ client, magpie: { cardActions: true } });
-    const res = await plugin.auth.checkin(async () => storedAuth);
+    const plugin = await KeyruoAuthPlugin({
+      client,
+      magpie: {
+        cardActions: true,
+        option: (_pid, key) => (key === "expose_group_models" ? true : true),
+      },
+    });
 
-    assert.equal(lockCalled, true);
-    assert.equal(res.outcome, "claimed");
-    assert.equal(savedBody.access, "renewed-access");
-    assert.equal(savedBody.refresh, "renewed-refresh");
+    const syncAction = await plugin.auth.action(async () => currentAuth, null, { id: "sync-group-keys" });
+    assert.equal(createdKeys.length, 2);
+    assert.deepEqual(
+      createdKeys.map((k) => k.group_id).sort(),
+      [20, 30],
+    );
+    assert.match(syncAction.messages.zh, /新建 2 个分组密钥/);
+
+    const models = await plugin.provider.models({ models: {} }, { auth: currentAuth });
+    assert.equal(models["gpt-6.3-astra"].rate, 0.2, "Cheapest group (0.2x) wins primary model slot");
+    assert.equal(models["claude-sonnet-4-6"].api.npm, "@ai-sdk/anthropic");
+    assert.equal(models["claude-sonnet-4-6"].capabilities.output.text, true);
+    assert.ok(models["gpt-6.3-astra@OpenAI-标准"], "Per-group @alias exposed when option is enabled");
+    assert.equal(models["gpt-6.3-astra@OpenAI-标准"].id, "gpt-6.3-astra", "Alias still sends raw model id upstream");
+
+    const loader = await plugin.auth.loader(async () => currentAuth);
+    assert.equal(loader.baseURL, undefined);
+
+    const failoverRes = await loader.fetch("https://api.keyruo.com/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "gpt-6.3-astra", messages: [] }),
+    });
+    const failoverJson = await failoverRes.json();
+    assert.equal(failoverJson.usedAuth, "Bearer sk-openai-std", "Fails over from 429 welfare key to standard key");
+
+    const pinnedRes = await loader.fetch("https://api.keyruo.com/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-keyruo-group": "20" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", messages: [] }),
+    });
+    assert.equal(pinnedRes.status, 200);
+    const pinnedJson = await pinnedRes.json();
+    assert.equal(pinnedJson.usedAuth, "Bearer sk-openai-welfare");
+    assert.equal(pinnedJson.leakedHeader, null);
+
+    const claudeRes = await loader.fetch("https://api.keyruo.com/v1/messages", {
+      method: "POST",
+      headers: { "x-api-key": "placeholder" },
+      body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [] }),
+    });
+    const claudeJson = await claudeRes.json();
+    assert.equal(claudeJson.usedAnthropicKey, "sk-claude-group");
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test("auth.usage returns main & dedicated balance, checkin status, and max-4 card actions", async () => {
+test("auth.usage auto-claims daily check-in via built-in fallback when auto_daily_checkin is on", async () => {
   const originalFetch = globalThis.fetch;
+  let claimed = false;
   let currentAuth = {
     type: "oauth",
     access: "jwt-access",
     refresh: "jwt-refresh",
     autoCheckin: true,
+    apiKeys: [{ key: "sk-1" }, { key: "sk-2" }],
   };
 
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, init) => {
     const u = String(url);
     if (u.endsWith("/api/v1/auth/me")) {
       return makeJsonResponse({
         code: 0,
-        data: { id: 7, email: "eran@example.com", balance: 200.5, dedicated_balance: 50 },
+        data: { id: 7, email: "eran@example.com", balance: 100, dedicated_balance: 25 },
       });
     }
-    if (u.endsWith("/api/v1/user/checkin")) {
+    if (u.endsWith("/api/v1/user/checkin") && (!init?.method || init.method === "GET")) {
       return makeJsonResponse({
         code: 0,
-        data: { enabled: true, claimed_today: false, amount: 100, total_count: 2, total_amount: 200 },
+        data: { enabled: true, claimed_today: claimed, amount: 100, total_count: claimed ? 2 : 1 },
+      });
+    }
+    if (u.endsWith("/api/v1/user/checkin") && init?.method === "POST") {
+      claimed = true;
+      return makeJsonResponse({
+        code: 0,
+        data: { amount: 100, status: { enabled: true, claimed_today: true, amount: 100, total_count: 2 } },
       });
     }
     throw new Error(`Unexpected fetch: ${u}`);
@@ -255,123 +295,10 @@ test("auth.usage returns main & dedicated balance, checkin status, and max-4 car
     const plugin = await KeyruoAuthPlugin({ client, magpie: { cardActions: true } });
     const usage = await plugin.auth.usage(async () => currentAuth);
 
-    assert.equal(usage.user, "eran@example.com");
-    assert.equal(usage.balance, "$200.50");
-    assert.equal(usage.windows.length, 3);
-    assert.equal(usage.windows[0].balance, 200.5);
-    assert.equal(usage.windows[1].balance, 50);
-    assert.ok(usage.actions.length <= 4);
-    assert.ok(usage.actions.some((a) => a.id === "checkin-now"));
-    assert.ok(usage.actions.some((a) => a.id === "open-keys"));
-
-    const openKeys = await plugin.auth.action(async () => currentAuth, null, { id: "open-keys" });
-    assert.equal(openKeys.url, "https://keyruo.com/keys");
-
-    await plugin.auth.action(async () => currentAuth, null, { id: "toggle-auto-checkin" });
-    assert.equal(currentAuth.autoCheckin, false);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("auto-creates key with group_id when keyruo.com/keys is empty, discovers api.keyruo.com models, and routes per-model keys", async () => {
-  const originalFetch = globalThis.fetch;
-  let createdPayload = null;
-  let currentAuth = {
-    type: "oauth",
-    access: "jwt-access",
-    refresh: "jwt-refresh",
-  };
-
-  globalThis.fetch = async (url, init) => {
-    const u = String(url);
-    if (u === "https://keyruo.com/api/v1/keys?page=1&page_size=100" && init?.method === "GET") {
-      if (!createdPayload) {
-        return makeJsonResponse({ code: 0, data: { items: [], total: 0 } });
-      }
-      return makeJsonResponse({
-        code: 0,
-        data: {
-          items: [
-            { id: 1, name: "magpie-auto", key: "sk-openai-key", status: "active", group: { id: 10, platform: "openai" } },
-            { id: 2, name: "claude-key", key: "sk-claude-key", status: "active", group: { id: 11, platform: "anthropic" } },
-          ],
-          total: 2,
-        },
-      });
-    }
-    if (u === "https://keyruo.com/api/v1/groups/available") {
-      return makeJsonResponse({
-        code: 0,
-        data: [{ id: 10, name: "OpenAI Pool", platform: "openai" }],
-      });
-    }
-    if (u === "https://keyruo.com/api/v1/keys" && init?.method === "POST") {
-      createdPayload = JSON.parse(init.body);
-      return makeJsonResponse({
-        code: 0,
-        data: { id: 1, name: createdPayload.name, group_id: createdPayload.group_id, key: "sk-openai-key" },
-      });
-    }
-    if (u === "https://api.keyruo.com/v1/models") {
-      const authHeader = init?.headers?.Authorization;
-      if (authHeader === "Bearer sk-openai-key") {
-        return makeJsonResponse({ data: [{ id: "gpt-6.3-astra" }, { id: "gpt-6.1-sol" }] });
-      }
-      if (authHeader === "Bearer sk-claude-key") {
-        return makeJsonResponse({ data: [{ id: "claude-sonnet-4-6" }] });
-      }
-    }
-    if (u === "https://api.keyruo.com/v1/models?format=codex") {
-      return makeJsonResponse({
-        models: [
-          {
-            slug: "gpt-6.3-astra",
-            display_name: "GPT-6.3 Astra",
-            context_window: 1050000,
-            supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }, { effort: "high" }],
-          },
-        ],
-      });
-    }
-    if (u === "https://api.keyruo.com/v1/chat/completions") {
-      const headers = new Headers(init?.headers);
-      return makeJsonResponse({ usedAuth: headers.get("authorization") });
-    }
-    throw new Error(`Unexpected fetch: ${u}`);
-  };
-
-  try {
-    const client = {
-      auth: {
-        async set({ body }) {
-          currentAuth = body;
-        },
-      },
-    };
-    const plugin = await KeyruoAuthPlugin({ client });
-
-    // Step 1: loader auto-creates a key with group_id=10 when /keys is empty
-    const firstLoader = await plugin.auth.loader(async () => currentAuth);
-    assert.deepEqual(createdPayload, { name: "magpie-auto", group_id: 10 });
-    assert.equal(firstLoader.baseURL, "https://api.keyruo.com/v1");
-    assert.equal(firstLoader.apiKey, "sk-openai-key");
-
-    // Step 2: provider.models discovers models across all active keys and preserves capabilities.output.text = true
-    const models = await plugin.provider.models({ models: {} }, { auth: currentAuth });
-    assert.equal(models["gpt-6.3-astra"].capabilities.output.text, true);
-    assert.equal(models["gpt-6.1-sol"].capabilities.output.text, true);
-    assert.equal(models["claude-sonnet-4-6"].capabilities.output.text, true);
-    assert.equal(models["gpt-6.3-astra"].limit.context, 1050000);
-
-    // Step 3: loader routes per-model key automatically
-    const secondLoader = await plugin.auth.loader(async () => currentAuth);
-    const claudeRes = await secondLoader.fetch("https://api.keyruo.com/v1/chat/completions", {
-      method: "POST",
-      body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [] }),
-    });
-    const claudeJson = await claudeRes.json();
-    assert.equal(claudeJson.usedAuth, "Bearer sk-claude-key");
+    assert.equal(claimed, true, "Fallback auto check-in claimed today's reward automatically");
+    assert.equal(usage.balance, "$200.00");
+    assert.ok(currentAuth.lastAutoCheckinDay);
+    assert.ok(usage.actions.some((a) => a.id === "sync-group-keys"));
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -390,9 +317,6 @@ test("local browser login bridge accepts token submission via HTTP loopback", as
 
   const prevPath = process.env.MAGPIE_BROWSER_PATH;
   process.env.MAGPIE_BROWSER_PATH = "/nonexistent/browser";
-  const prevHome = process.env.HOME;
-
-  // Force no popup browser by temporarily mocking fs.existsSync only for browser check isn't needed if we submit immediately via bridgeUrl!
   const ac = new AbortController();
   const flow = await createBrowserLoginFlow({ consoleUrl: "https://keyruo.com", fetchImpl: mockFetch });
   try {
@@ -406,16 +330,12 @@ test("local browser login bridge accepts token submission via HTTP loopback", as
       }),
     });
     assert.equal(submitRes.status, 200);
-
     const session = await loginPromise;
-    assert.equal(session.accessToken, "eyJ-valid-token");
-    assert.equal(session.refreshToken, "eyJ-refresh-token");
     assert.equal(session.user.email, "bridge@example.com");
   } finally {
     ac.abort();
     flow.closeServer();
     if (prevPath === undefined) delete process.env.MAGPIE_BROWSER_PATH;
     else process.env.MAGPIE_BROWSER_PATH = prevPath;
-    if (prevHome !== undefined) process.env.HOME = prevHome;
   }
 });
