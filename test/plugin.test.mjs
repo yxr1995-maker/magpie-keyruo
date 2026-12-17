@@ -339,3 +339,27 @@ test("local browser login bridge accepts token submission via HTTP loopback", as
     else process.env.MAGPIE_BROWSER_PATH = prevPath;
   }
 });
+
+test("gpt-6.x astra/sol models route to OpenAI Responses (/v1/responses), not chat_completions", async () => {
+  const { resolveModelProtocol, isResponsesOnlyModel } = await import("../lib/api.mjs");
+  const { _internal } = await import("../index.mjs");
+
+  for (const id of ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6.2-astra"]) {
+    assert.equal(isResponsesOnlyModel(id), true, `${id} recognized as Responses-only`);
+    const proto = resolveModelProtocol("openai", id, "https://api.keyruo.com");
+    assert.equal(proto.npm, "@ai-sdk/openai", `${id} uses Responses provider`);
+    assert.equal(proto.url, "https://api.keyruo.com/v1");
+  }
+  // Non-Responses models and unrelated families stay on chat completions.
+  assert.equal(isResponsesOnlyModel("claude-sonnet-4-6"), false);
+  assert.equal(isResponsesOnlyModel("gpt-5.4"), false);
+  assert.equal(
+    resolveModelProtocol("openai", "gpt-5.4", "https://api.keyruo.com").npm,
+    "@ai-sdk/openai-compatible",
+  );
+
+  // Fallback/default catalog (before dynamic model listing) must also carry the override.
+  assert.equal(_internal.DEFAULT_MODELS["gpt-6.3-astra"].api.npm, "@ai-sdk/openai");
+  assert.equal(_internal.DEFAULT_MODELS["gpt-6.3-astra"].provider.npm, "@ai-sdk/openai");
+  assert.equal(_internal.DEFAULT_MODELS["gpt-6.1-sol"].api.npm, "@ai-sdk/openai");
+});
