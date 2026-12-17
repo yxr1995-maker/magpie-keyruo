@@ -363,3 +363,96 @@ test("gpt-6.x astra/sol models route to OpenAI Responses (/v1/responses), not ch
   assert.equal(_internal.DEFAULT_MODELS["gpt-6.3-astra"].provider.npm, "@ai-sdk/openai");
   assert.equal(_internal.DEFAULT_MODELS["gpt-6.1-sol"].api.npm, "@ai-sdk/openai");
 });
+
+test("account/model helpers never pass a non-AbortSignal to fetch (fixes 'signal is not of type AbortSignal')", async () => {
+  const {
+    fetchCurrentUser,
+    fetchModels,
+    fetchPublicSettings,
+  } = await import("../lib/api.mjs");
+
+  const seenSignals = [];
+  // Mimic Node/undici fetch: a truthy non-AbortSignal makes fetch throw.
+  const strictFetch = async (url, init) => {
+    const sig = init?.signal;
+    if (sig !== undefined && !(sig instanceof AbortSignal)) {
+      throw new TypeError(`RequestInit: Expected signal ("${JSON.stringify(sig)}") to be an instance of AbortSignal.`);
+    }
+    seenSignals.push(sig);
+    const u = String(url);
+    if (u.endsWith("/api/v1/settings/public")) {
+      return makeJsonResponse({ code: 0, data: { api_base_url: "https://api.keyruo.com", site_name: "KEY RUO" } });
+    }
+    if (u.endsWith("/api/v1/auth/me")) {
+      return makeJsonResponse({ code: 0, data: { id: 1, email: "u@example.com", balance: 5 } });
+    }
+    if (u.endsWith("/v1/models")) {
+      return makeJsonResponse({ data: [{ id: "gpt-6.3-astra" }] });
+    }
+    if (u.endsWith("/v1/models?format=codex")) {
+      return makeJsonResponse({ models: [] });
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  // No signal supplied by caller (usage / models refresh path).
+  const settings = await fetchPublicSettings("https://keyruo.com", { fetchImpl: strictFetch });
+  assert.equal(settings.apiBaseUrl, "https://api.keyruo.com");
+  const user = await fetchCurrentUser("https://keyruo.com", "tok", { fetchImpl: strictFetch });
+  assert.equal(user.email, "u@example.com");
+  const { models } = await fetchModels("https://api.keyruo.com", "sk-x", {}, { fetchImpl: strictFetch });
+  assert.ok(models["gpt-6.3-astra"]);
+
+  // Explicit garbage signal object is dropped rather than forwarded.
+  await fetchPublicSettings("https://keyruo.com", { fetchImpl: strictFetch, signal: {} });
+  assert.ok(seenSignals.every((s) => s === undefined));
+
+  // A real AbortSignal is forwarded intact.
+  const ac = new AbortController();
+  await fetchCurrentUser("https://keyruo.com", "tok", { fetchImpl: strictFetch, signal: ac.signal });
+  assert.equal(seenSignals.at(-1), ac.signal);
+});
+
+test("upstream 403 policy response passes through unchanged without client-identity spoofing", async () => {
+  const originalFetch = globalThis.fetch;
+  const upstreamMessage = "本站 OpenAI 模型仅支持最新官方交互式编程客户端使用、请升级客户端";
+  let capturedHeaders = null;
+  let capturedBody = null;
+
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u === "https://api.keyruo.com/v1/responses") {
+      capturedHeaders = new Headers(init?.headers);
+      capturedBody = JSON.parse(init.body);
+      return makeJsonResponse({ error: { message: upstreamMessage, type: "forbidden" } }, 403);
+    }
+    throw new Error(`Unexpected fetch: ${u}`);
+  };
+
+  try {
+    const plugin = await KeyruoAuthPlugin({ client: {}, magpie: { cardActions: true } });
+    const auth = {
+      type: "api",
+      key: "sk-test",
+      modelKeyMap: { "gpt-6.3-astra": "sk-test" },
+    };
+    const loader = await plugin.auth.loader(async () => auth);
+    const res = await loader.fetch("https://api.keyruo.com/v1/responses", {
+      method: "POST",
+      headers: { "user-agent": "caller-sdk/1.0", authorization: "Bearer placeholder" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: "hi" }),
+    });
+    assert.equal(res.status, 403);
+    const json = await res.json();
+    assert.equal(json.error.message, upstreamMessage);
+    assert.equal(capturedBody.store, false);
+    // Plugin only swaps auth; it must not forge official-client identity headers.
+    assert.equal(capturedHeaders.get("user-agent"), "caller-sdk/1.0");
+    assert.equal(capturedHeaders.get("authorization"), "Bearer sk-test");
+    for (const name of ["x-codex", "x-client", "originator", "x-stainless-lang"]) {
+      assert.equal(capturedHeaders.get(name), null, `must not inject ${name}`);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
