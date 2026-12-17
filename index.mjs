@@ -24,9 +24,16 @@ const OPT_AUTO_GROUP_KEYS = "auto_create_group_keys";
 const OPT_AUTO_DAILY_CHECKIN = "auto_daily_checkin";
 const OPT_EXPOSE_GROUP_MODELS = "expose_group_models";
 
+const RESPONSES_PROVIDER = { npm: "@ai-sdk/openai", api: normalizeApiV1Url(DEFAULT_API_BASE_URL) };
 const DEFAULT_MODELS = {
-  "gpt-6.3-astra": buildModelEntry("gpt-6.3-astra"),
-  "gpt-6.1-sol": buildModelEntry("gpt-6.1-sol"),
+  "gpt-6.3-astra": buildModelEntry("gpt-6.3-astra", {
+    api: { id: "gpt-6.3-astra", ...RESPONSES_PROVIDER },
+    provider: RESPONSES_PROVIDER,
+  }),
+  "gpt-6.1-sol": buildModelEntry("gpt-6.1-sol", {
+    api: { id: "gpt-6.1-sol", ...RESPONSES_PROVIDER },
+    provider: RESPONSES_PROVIDER,
+  }),
 };
 
 const FAILOVER_STATUSES = new Set([402, 403, 429, 500, 502, 503, 504]);
