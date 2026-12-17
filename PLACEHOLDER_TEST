@@ -1,0 +1,11 @@
+"use strict";
+
+// Regression tests for the KEY RUO plugin.
+// Run: npm test
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+// …existing tests kept as-is…
+
+// placeholder

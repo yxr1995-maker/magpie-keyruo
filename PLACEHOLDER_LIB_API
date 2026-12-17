@@ -1,0 +1,55 @@
+"use strict";
+
+// Shared request helper for the KEY RUO panel API.
+//
+// All calls go through apiRequest(), which:
+//   * prefixes the panel base URL,
+//   * attaches the bearer token when present,
+//   * normalizes the AbortSignal (see normalizeSignal),
+//   * parses JSON or text bodies,
+//   * and normalizes panel error payloads into Errors with .status.
+
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+// fetch() demands a real AbortSignal (an object with `aborted` and
+// `addEventListener`); anything else (a plain `{}`, undefined, null) must be
+// dropped, otherwise Node/undici throws `TypeError: signal is not of type
+// AbortSignal`.
+function normalizeSignal(signal) {
+  if (signal && typeof signal === "object" && typeof signal.aborted === "boolean" && typeof signal.addEventListener === "function") {
+    return signal;
+  }
+  return undefined;
+}
+
+const api = {
+  /** Fetch the panel status (version, announcements, uptime). */
+  async status(baseURL, { signal } = {}) {
+    return apiRequest(`${baseURL}/api/v1/status`, { signal: normalizeSignal(signal) });
+  },
+
+  /** List available model groups with their model catalog. */
+  async groups(baseURL, { signal } = {}) {
+    return apiRequest(`${baseURL}/api/v1/groups`, { signal: normalizeSignal(signal) });
+  },
+
+  /** Fetch the current user profile (also carries the wallet balance). */
+  async user(baseURL, token, { signal } = {}) {
+    return apiRequest(`${baseURL}/api/v1/user`, bearer(token), { signal: normalizeSignal(signal) });
+  },
+
+  /** List the account's API keys. */
+  async keys(baseURL, token, { signal } = {}) {
+    return apiRequest(`${baseURL}/api/v1/keys`, bearer(token), { signal: normalizeSignal(signal) });
+  },
+
+  /**
+   * Create one API key bound to a group.
+   *
+   * The panel only allows a handful of key creations per day; callers should
+   * cache the created key id.
+   */
+  async createKey(baseURL, token, { name, group }, { signal } = {}) {
+    return apiRequest(`${baseURL}/api/v1/keys`, bearer(token), { method: "POST", body: JSON.stringify({ name, group }) , signal: normalizeSignal(signal) });
+  },
+};
